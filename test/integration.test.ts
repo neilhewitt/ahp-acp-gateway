@@ -156,6 +156,80 @@ test('reconnect with no missed actions returns snapshots for a fresh window', as
   await reopened.shutdown();
 });
 
+// A client may offer windowed delivery on every non-root subscribe; the raw
+// request is used because the reference client's subscribe() helper never does.
+function subscribeWithOffer(
+  client: AhpClient,
+  channel: string,
+  flowControl: unknown = { receive: { windowBytes: 1024 * 1024, maxFrameBytes: 16 * 1024 * 1024 } },
+) {
+  const params: Record<string, unknown> = { channel };
+  if (flowControl !== undefined) params.flowControl = flowControl;
+  return client.request('subscribe', params as never);
+}
+
+test('subscribe accepts a flowControl offer and serves ordinary delivery', async (t) => {
+  const fixture = await startFixture();
+  t.after(fixture.close);
+  const client = await connectClient(fixture.url, 'flow-control');
+  t.after(() => client.shutdown());
+  const { session, chat } = await createSession(client, 'flow-control');
+  for (const channel of [session, chat]) {
+    const result = await subscribeWithOffer(client, channel);
+    assert.equal(
+      (result as { flowControl?: unknown }).flowControl,
+      undefined,
+      'windowed delivery is not implemented, so the offer is not accepted or echoed',
+    );
+    assert.equal(result.snapshot?.resource, channel, 'ordinary delivery returns the snapshot');
+  }
+  const first = await subscribeWithOffer(client, chat);
+  const again = await subscribeWithOffer(client, chat);
+  assert.equal(again.snapshot?.fromSeq, first.snapshot?.fromSeq, 're-subscribe neither replays nor duplicates');
+
+  const subscription = client.attachSubscription(chat);
+  client.dispatch(chat, userTurn(crypto.randomUUID(), 'hello'));
+  const actions = await collectUntil(subscription, ActionType.ChatTurnComplete);
+  assert.ok(actions.length >= 2);
+  assert.ok(actions.every((item) => item.serverSeq > 0));
+});
+
+test('subscribe rejects malformed flowControl offers with invalid params', async (t) => {
+  const fixture = await startFixture();
+  t.after(fixture.close);
+  const client = await connectClient(fixture.url, 'flow-control-invalid');
+  t.after(() => client.shutdown());
+  const { chat } = await createSession(client, 'flow-control-invalid');
+  const expectRpcCode = (expectedCode: number, message?: string) => (error: unknown) => {
+    assert.equal((error as { code?: number }).code, expectedCode, message ?? String(error));
+    return true;
+  };
+  await assert.rejects(
+    client.request('subscribe', { channel: 'ahp-session:/does-not-exist' }),
+    expectRpcCode(-32001),
+  );
+  await assert.rejects(
+    subscribeWithOffer(client, 'ahp-session:/does-not-exist'),
+    expectRpcCode(-32001, 'an unknown channel is reported as not found, not as a bad offer'),
+  );
+  for (const flowControl of [
+    'windowed',
+    true,
+    {},
+    { receive: 'unlimited' },
+    { receive: {} },
+    { receive: { windowBytes: 0, maxFrameBytes: 1024 } },
+    { receive: { windowBytes: 1024, maxFrameBytes: 1023 } },
+    { receive: { windowBytes: 1.5, maxFrameBytes: 1024 } },
+    { receive: { windowBytes: 1048576, maxFrameBytes: '16777216' } },
+  ]) {
+    await assert.rejects(
+      subscribeWithOffer(client, chat, flowControl),
+      expectRpcCode(-32602, `offer ${JSON.stringify(flowControl)} must be rejected as invalid params`),
+    );
+  }
+});
+
 test('gateway shutdown terminates open WebSockets without waiting for clients to exit', async () => {
   const fixture = await startFixture();
   const socket = await new Promise<WebSocket>((resolve, reject) => {
